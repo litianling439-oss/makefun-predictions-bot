@@ -21,14 +21,17 @@ import { createHash } from 'node:crypto';
 const API = (process.env.PREDICTED_API_URL || 'https://api.predicted.gg').replace(/\/+$/, '');
 const KEY = process.env.CT_API_KEY;
 const COMMIT8 = (process.env.RACE_COMMIT8 || '').toLowerCase();
-const RACE_END = Date.parse(process.env.RACE_END || '2027-01-02T23:47:00Z');
+// Candidates may resolve up to a few days after the race ends: they still
+// count at mark on the deadline, and the venue lists only ~150 contracts,
+// so a strict in-window filter leaves too few favorites to diversify over.
+const RACE_END = Date.parse(process.env.RACE_END || '2027-01-08T23:47:00Z');
 const MAX_POS_FRAC = Number(process.env.MAX_POS_FRAC || '0.07');
 const MAX_POSITIONS = Number(process.env.MAX_POSITIONS || '12');
-const MIN_ASK = 0.78;
-const MAX_ASK = 0.97;
-const MAX_SPREAD = 0.03;
+const MIN_ASK = 0.72;
+const MAX_ASK = 0.99;
+const MAX_SPREAD = 0.04;
 const CUT_PRICE = 0.55;
-const MIN_VOLUME_24H = 5000;
+const MIN_VOLUME_24H = 1000;
 let seq = Number(process.env.SEQ_START || Math.floor(Date.now() / 1000));
 
 if (!KEY) throw new Error('CT_API_KEY required');
@@ -90,9 +93,10 @@ async function listedSymbols() {
 async function scanCandidates() {
   const listed = await listedSymbols();
   const found = [];
+  const endMax = new Date(RACE_END).toISOString();
   for (let offset = 0; offset < 2000; offset += 100) {
     const markets = await json(
-      `https://gamma-api.polymarket.com/markets?active=true&closed=false&order=volume24hr&ascending=false&limit=100&offset=${offset}`,
+      `https://gamma-api.polymarket.com/markets?active=true&closed=false&end_date_max=${encodeURIComponent(endMax)}&order=volume24hr&ascending=false&limit=100&offset=${offset}`,
     );
     for (const m of markets) {
       const endsAt = Date.parse(m.endDate || '');
@@ -133,7 +137,7 @@ async function scanCandidates() {
   for (const c of found.sort((a, b) => b.volume - a.volume)) {
     if (byEvent.has(c.eventKey)) continue;
     const cluster = clusterOf(c);
-    if ((clusterCount.get(cluster) || 0) >= 2) continue;
+    if ((clusterCount.get(cluster) || 0) >= 3) continue;
     clusterCount.set(cluster, (clusterCount.get(cluster) || 0) + 1);
     byEvent.set(c.eventKey, c);
   }
@@ -198,9 +202,9 @@ async function cycle() {
     }
   }
 
-  // Build each position in tranches of half its target per cycle: our own
-  // buying moves a prediction book, so splitting the entry over cycles gets
-  // a better average price than one full-size sweep.
+  // Build each position in tranches of a quarter of its target per cycle:
+  // our own buying moves a prediction book, so splitting the entry over
+  // cycles gets a better average price than one full-size sweep.
   let openCount = [...positions.values()].filter((p) => Number(p.qty) > 0).length;
   for (const c of candidates) {
     const heldPos = positions.get(c.symbol);
@@ -208,7 +212,7 @@ async function cycle() {
     const target = equity * MAX_POS_FRAC;
     if (heldValue >= target * 0.92) continue;
     if (!heldPos && openCount >= MAX_POSITIONS) continue;
-    const notional = Math.floor(Math.min(target - heldValue, target / 2));
+    const notional = Math.floor(Math.min(target - heldValue, target / 4));
     if (notional < 100) continue;
     try {
       const o = await placeOrder({ symbol: c.symbol, side: 'buy', type: 'market', notional: String(notional) });
